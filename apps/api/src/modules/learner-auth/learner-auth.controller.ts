@@ -36,11 +36,39 @@ export class LearnerAuthController {
     return this.learnerAuth.login(dto);
   }
 
+  /**
+   * Google Sign-In. The body is a plain object so extra keys are ignored.
+   * `/auth/google/exchange` is the same call for builds that still use that path.
+   */
+  @Post('auth/google')
+  @Post('auth/google/exchange')
+  googleSignIn(@Body() body: Record<string, unknown>) {
+    const text = (value: unknown) =>
+      typeof value === 'string' && value.trim() ? value.trim() : undefined;
+    const num = (value: unknown) => {
+      if (typeof value === 'number' && Number.isFinite(value)) return value;
+      if (typeof value === 'string' && value.trim()) {
+        const parsed = Number(value);
+        if (Number.isFinite(parsed)) return parsed;
+      }
+      return undefined;
+    };
+    return this.learnerAuth.googleSignIn({
+      idToken: text(body?.idToken) ?? text(body?.id_token) ?? '',
+      phone: text(body?.phone),
+      city: text(body?.city),
+      addressLine1: text(body?.addressLine1),
+      addressLine2: text(body?.addressLine2),
+      state: text(body?.state),
+      pincode: text(body?.pincode),
+      placeId: text(body?.placeId),
+      latitude: num(body?.latitude),
+      longitude: num(body?.longitude),
+    });
+  }
+
   @Post('auth/challenges/:id/verify')
-  verifyChallenge(
-    @Param('id') id: string,
-    @Body() dto: VerifyChallengeDto,
-  ) {
+  verifyChallenge(@Param('id') id: string, @Body() dto: VerifyChallengeDto) {
     return this.learnerAuth.verifyChallenge(id, dto);
   }
 

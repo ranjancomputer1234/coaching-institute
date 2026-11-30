@@ -1,16 +1,22 @@
 import {
   BadRequestException,
+  ConflictException,
+  ForbiddenException,
   Injectable,
+  Logger,
+  ServiceUnavailableException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { JwtService, JwtSignOptions } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
+import { OAuth2Client } from 'google-auth-library';
 import * as bcrypt from 'bcrypt';
 import * as crypto from 'crypto';
 import { LearnerAccountState } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { EmailService } from '../email/email.service';
 import {
+  LearnerGoogleSignInDto,
   LearnerLoginDto,
   LearnerRegisterDto,
   LearnerUpdateMeDto,
@@ -21,18 +27,71 @@ import {
   VerifyChallengeDto,
 } from './dto/learner-auth.dto';
 
+type AddressFields = {
+  city?: string | null;
+  addressLine1?: string | null;
+  addressLine2?: string | null;
+  state?: string | null;
+  pincode?: string | null;
+  placeId?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
+};
+
 const OTP_TTL_MINUTES = 10;
 const PURPOSE_VERIFY = 'email_verify';
 const PURPOSE_RESET = 'password_reset';
 
 @Injectable()
 export class LearnerAuthService {
+  private readonly logger = new Logger(LearnerAuthService.name);
+  private googleClient: OAuth2Client | null = null;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly jwtService: JwtService,
     private readonly config: ConfigService,
     private readonly email: EmailService,
   ) {}
+
+  private googleClientIds(): string[] {
+    const keys = [
+      'GOOGLE_CLIENT_IDS',
+      'GOOGLE_CLIENT_ID',
+      'GOOGLE_WEB_CLIENT_ID',
+      'GOOGLE_ANDROID_CLIENT_ID',
+    ];
+    const ids = new Set<string>();
+    for (const key of keys) {
+      const raw = this.config.get<string>(key);
+      if (!raw) continue;
+      for (const part of raw.split(/[\s,]+/)) {
+        const id = part.trim();
+        if (id.endsWith('.apps.googleusercontent.com')) ids.add(id);
+      }
+    }
+    return [...ids];
+  }
+
+  private getGoogleClient(): OAuth2Client {
+    if (!this.googleClient) {
+      this.googleClient = new OAuth2Client();
+    }
+    return this.googleClient;
+  }
+
+  private addressData(dto: AddressFields) {
+    return {
+      city: dto.city?.trim().slice(0, 100) || undefined,
+      addressLine1: dto.addressLine1?.trim() || undefined,
+      addressLine2: dto.addressLine2?.trim() || undefined,
+      state: dto.state?.trim() || undefined,
+      pincode: dto.pincode?.trim() || undefined,
+      placeId: dto.placeId?.trim() || undefined,
+      latitude: dto.latitude ?? undefined,
+      longitude: dto.longitude ?? undefined,
+    };
+  }
 
   private async signLearnerToken(learnerId: string, email?: string | null) {
     const secret: string = this.config.get<string>(
@@ -63,6 +122,14 @@ export class LearnerAuthService {
     email: string | null;
     phone: string | null;
     city: string | null;
+    addressLine1?: string | null;
+    addressLine2?: string | null;
+    state?: string | null;
+    pincode?: string | null;
+    placeId?: string | null;
+    latitude?: number | null;
+    longitude?: number | null;
+    googleSub?: string | null;
     accountState: LearnerAccountState;
     verifiedEmail: boolean;
     verifiedPhone: boolean;
@@ -76,6 +143,14 @@ export class LearnerAuthService {
       email: learner.email,
       phone: learner.phone,
       city: learner.city,
+      addressLine1: learner.addressLine1 ?? null,
+      addressLine2: learner.addressLine2 ?? null,
+      state: learner.state ?? null,
+      pincode: learner.pincode ?? null,
+      placeId: learner.placeId ?? null,
+      latitude: learner.latitude ?? null,
+      longitude: learner.longitude ?? null,
+      hasGoogle: Boolean(learner.googleSub),
       accountState: learner.accountState,
       verifiedEmail: learner.verifiedEmail,
       verifiedPhone: learner.verifiedPhone,
@@ -111,7 +186,11 @@ export class LearnerAuthService {
     return { challenge, code, expiresMinutes: OTP_TTL_MINUTES };
   }
 
-  private async assertChallenge(challengeId: string, purpose: string, code: string) {
+  private async assertChallenge(
+    challengeId: string,
+    purpose: string,
+    code: string,
+  ) {
     const challenge = await this.prisma.authChallenge.findUnique({
       where: { id: challengeId },
     });
@@ -183,7 +262,7 @@ export class LearnerAuthService {
         email,
         phone: dto.phone,
         phoneNormalized: dto.phone?.replace(/\D/g, '') || undefined,
-        city: dto.city,
+        ...this.addressData(dto),
         accountState: requireVerify
           ? LearnerAccountState.pending_verification
           : LearnerAccountState.active,
@@ -272,10 +351,9 @@ export class LearnerAuthService {
     dto: ResendVerificationDto,
     authedLearnerId?: string,
   ) {
-    let learner =
-      authedLearnerId
-        ? await this.prisma.learner.findUnique({ where: { id: authedLearnerId } })
-        : null;
+    let learner = authedLearnerId
+      ? await this.prisma.learner.findUnique({ where: { id: authedLearnerId } })
+      : null;
 
     if (!learner && dto.email) {
       learner = await this.prisma.learner.findUnique({
@@ -355,6 +433,181 @@ export class LearnerAuthService {
       challengeId: challenge.id,
       email: learner.email,
       queued: true,
+    };
+  }
+
+  async googleSignIn(dto: LearnerGoogleSignInDto) {
+    const audiences = this.googleClientIds();
+    if (!audiences.length) {
+      throw new ServiceUnavailableException({
+        code: 'GOOGLE_AUTH_NOT_CONFIGURED',
+        message:
+          'Google sign-in is unavailable right now. Continue with email, or try again later.',
+        fieldErrors: {},
+      });
+    }
+
+    const idToken = dto.idToken?.trim() ?? '';
+    if (!idToken) {
+      throw new UnauthorizedException({
+        code: 'GOOGLE_TOKEN_INVALID',
+        message: 'Google sign-in expired. Try again.',
+        fieldErrors: {},
+      });
+    }
+
+    let payload: {
+      sub?: string;
+      email?: string;
+      email_verified?: boolean | string;
+      given_name?: string;
+      family_name?: string;
+      name?: string;
+    };
+    try {
+      const ticket = await this.getGoogleClient().verifyIdToken({
+        idToken,
+        audience: audiences,
+      });
+      payload = ticket.getPayload() ?? {};
+    } catch (err) {
+      this.logger.warn(
+        `Google token verify failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      throw new UnauthorizedException({
+        code: 'GOOGLE_TOKEN_INVALID',
+        message: 'Google sign-in expired. Try again.',
+        fieldErrors: {},
+      });
+    }
+
+    const googleSub = payload.sub?.trim();
+    if (!googleSub) {
+      throw new UnauthorizedException({
+        code: 'GOOGLE_TOKEN_INVALID',
+        message: 'Google sign-in expired. Try again.',
+        fieldErrors: {},
+      });
+    }
+
+    const email = payload.email?.toLowerCase().trim();
+    if (!email) {
+      throw new BadRequestException({
+        code: 'GOOGLE_PROFILE_INCOMPLETE',
+        message:
+          'That Google account has no email. Choose an account that includes an email address.',
+        fieldErrors: {},
+      });
+    }
+
+    const emailVerified =
+      payload.email_verified === true || payload.email_verified === 'true';
+    if (!emailVerified) {
+      throw new BadRequestException({
+        code: 'GOOGLE_EMAIL_UNVERIFIED',
+        message: 'Verify that email with Google, then try again.',
+        fieldErrors: {},
+      });
+    }
+
+    const given = payload.given_name?.trim() || '';
+    const family = payload.family_name?.trim() || '';
+    const nameParts = (payload.name?.trim() || '').split(/\s+/).filter(Boolean);
+    const firstName = given || nameParts[0] || 'Learner';
+    const lastName = family || (given ? '' : nameParts.slice(1).join(' '));
+
+    let learner = await this.prisma.learner.findUnique({
+      where: { googleSub },
+    });
+    if (!learner) {
+      const byEmail = await this.prisma.learner.findUnique({
+        where: { email },
+      });
+      if (byEmail?.googleSub && byEmail.googleSub !== googleSub) {
+        throw new ConflictException({
+          code: 'GOOGLE_ACCOUNT_CONFLICT',
+          message:
+            'This email is already linked to a different Google account.',
+          fieldErrors: {},
+        });
+      }
+      learner = byEmail;
+    }
+
+    let isNewUser = false;
+
+    if (learner) {
+      if (
+        learner.accountState === LearnerAccountState.suspended ||
+        learner.accountState === LearnerAccountState.blocked ||
+        learner.accountState === LearnerAccountState.deleted ||
+        learner.accountState === LearnerAccountState.deletion_requested
+      ) {
+        throw new ForbiddenException({
+          code: 'UNAUTHORIZED',
+          message:
+            'This account cannot sign in. Contact the institute if you think this is a mistake.',
+          fieldErrors: {},
+        });
+      }
+
+      learner = await this.prisma.learner.update({
+        where: { id: learner.id },
+        data: {
+          googleSub: learner.googleSub ?? googleSub,
+          email: learner.email ?? email,
+          verifiedEmail: true,
+          accountState:
+            learner.accountState === LearnerAccountState.pending_verification
+              ? LearnerAccountState.active
+              : learner.accountState,
+          firstName: learner.firstName || firstName,
+          lastName: learner.lastName || lastName,
+          phone: dto.phone ?? learner.phone,
+          phoneNormalized: dto.phone
+            ? dto.phone.replace(/\D/g, '') || undefined
+            : undefined,
+          ...this.addressData({
+            city: dto.city ?? learner.city,
+            addressLine1: dto.addressLine1 ?? learner.addressLine1,
+            addressLine2: dto.addressLine2 ?? learner.addressLine2,
+            state: dto.state ?? learner.state,
+            pincode: dto.pincode ?? learner.pincode,
+            placeId: dto.placeId ?? learner.placeId,
+            latitude: dto.latitude ?? learner.latitude,
+            longitude: dto.longitude ?? learner.longitude,
+          }),
+          lastActiveAt: new Date(),
+        },
+      });
+    } else {
+      isNewUser = true;
+      const passwordHash = await bcrypt.hash(
+        crypto.randomBytes(32).toString('hex'),
+        10,
+      );
+      learner = await this.prisma.learner.create({
+        data: {
+          firstName,
+          lastName,
+          email,
+          googleSub,
+          phone: dto.phone,
+          phoneNormalized: dto.phone?.replace(/\D/g, '') || undefined,
+          ...this.addressData(dto),
+          accountState: LearnerAccountState.active,
+          verifiedEmail: true,
+          source: 'google',
+          lastActiveAt: new Date(),
+          credential: { create: { passwordHash } },
+        },
+      });
+    }
+
+    return {
+      accessToken: await this.signLearnerToken(learner.id, learner.email),
+      learner: this.toProfile(learner),
+      isNewUser,
     };
   }
 
@@ -568,7 +821,7 @@ export class LearnerAuthService {
         lastName: dto.lastName?.trim(),
         phone: dto.phone,
         phoneNormalized: dto.phone?.replace(/\D/g, '') || undefined,
-        city: dto.city,
+        ...this.addressData(dto),
         appVersion: dto.appVersion,
         lastActiveAt: new Date(),
       },

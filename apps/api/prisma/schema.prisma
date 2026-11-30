@@ -146,6 +146,15 @@ model Learner {
   phone           String?
   phoneNormalized String?
   city            String?
+  /// Google OAuth subject (`sub`) when signed in with Google.
+  googleSub       String?             @unique
+  addressLine1    String?
+  addressLine2    String?
+  state           String?
+  pincode         String?
+  placeId         String?
+  latitude        Float?
+  longitude       Float?
   accountState    LearnerAccountState @default(pending_verification)
   verifiedEmail   Boolean             @default(false)
   verifiedPhone   Boolean             @default(false)
