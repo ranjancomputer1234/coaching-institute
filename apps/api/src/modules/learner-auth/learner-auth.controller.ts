@@ -38,11 +38,19 @@ export class LearnerAuthController {
 
   /**
    * Google Sign-In. The body is a plain object so extra keys are ignored.
-   * `/auth/google/exchange` is the same call for builds that still use that path.
+   * Nest keeps one route decorator per method, so the older path is separate.
    */
   @Post('auth/google')
-  @Post('auth/google/exchange')
   googleSignIn(@Body() body: Record<string, unknown>) {
+    return this.exchangeGoogle(body);
+  }
+
+  @Post('auth/google/exchange')
+  googleExchange(@Body() body: Record<string, unknown>) {
+    return this.exchangeGoogle(body);
+  }
+
+  private exchangeGoogle(body: Record<string, unknown>) {
     const text = (value: unknown) =>
       typeof value === 'string' && value.trim() ? value.trim() : undefined;
     const num = (value: unknown) => {
